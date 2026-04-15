@@ -1,0 +1,194 @@
+#include <stdio.h>
+#include <string.h>
+#include "platform.h"
+#include "xil_printf.h"
+#include "xparameters.h"
+#include "xstatus.h"
+#include "xil_types.h"
+#include "xil_assert.h"
+#include "xuartps_hw.h"
+#include "xgpiops.h"
+#include "xscugic.h"
+#include "xplatform_info.h"
+#include "xil_exception.h"
+#include "sleep.h"
+
+#define UART_BASEADDR       XPAR_XUARTPS_0_BASEADDR
+#define UART_CLOCK_HZ       XPAR_XUARTPS_0_CLOCK_HZ
+#define TEST_BUFFER_SIZE    256
+#define CHAR_ENTER          0x0a
+#define CHAR_ESC            0x1b
+#define CHAR_A              0x41
+
+#define GPIO_DEVICE_ID      XPAR_XGPIOPS_0_DEVICE_ID
+#define INTC_DEVICE_ID      XPAR_SCUGIC_SINGLE_DEVICE_ID
+#define GPIO_INTERRUPT_ID   XPAR_XGPIOPS_0_INTR
+#define GPIO_BANK           XGPIOPS_BANK0
+
+static XGpioPs Gpio; 
+static XScuGic Intc; 
+
+/* ARM input GPIOs (注意：这里由原先的 3个 变成了 4个) */
+u32 clk_out = 0 + 54;
+u32 letter[4] = {1 + 54, 2 + 54, 3 + 54, 4 + 54};
+u32 state_probe[4] = {5 + 54, 6 + 54, 7 + 54, 8 + 54};
+
+/* ARM output GPIOs (相应的，输出引脚编号顺延推后) */
+u32 clk_in = 9 + 54;
+u32 enable = 10 + 54;
+u32 in_vec[2] = {11 + 54, 12 + 54};
+
+
+void rst_decoder (XScuGic *Intc, XGpioPs *Gpio, u16 DeviceId, u16 GpioIntrId);
+void call_decoder (u8 RecvBuffer[], u32 n_chars, XGpioPs *Gpio);
+
+int main(void)
+{
+    init_platform();
+    
+    u8 RUNNING;
+    u8 RecvChar;
+    u8 RecvBuffer[TEST_BUFFER_SIZE] = {0};
+    u32 n_chars = 0;
+    u32 CntrlRegister;
+
+    CntrlRegister = XUartPs_ReadReg(UART_BASEADDR, XUARTPS_CR_OFFSET);
+    XUartPs_WriteReg(UART_BASEADDR, XUARTPS_CR_OFFSET,
+                     ((CntrlRegister & ~XUARTPS_CR_EN_DIS_MASK) |
+                      XUARTPS_CR_TX_EN | XUARTPS_CR_RX_EN));
+
+    RUNNING = 1;
+    rst_decoder(&Intc, &Gpio, GPIO_DEVICE_ID, GPIO_INTERRUPT_ID);
+    xil_printf("RST FPGA decoder upon start.\n\r");
+
+    while (RUNNING) {
+        while (!XUartPs_IsReceiveData(UART_BASEADDR));
+        RecvChar = XUartPs_ReadReg(UART_BASEADDR, XUARTPS_FIFO_OFFSET);
+        
+        if (CHAR_A == RecvChar) {
+            call_decoder(RecvBuffer, n_chars, &Gpio);
+            n_chars = 0;
+            memset(RecvBuffer, 0, sizeof(RecvBuffer));
+            rst_decoder(&Intc, &Gpio, GPIO_DEVICE_ID, GPIO_INTERRUPT_ID);
+            xil_printf("RST FPGA decoder upon start.\n\r");
+        }
+        else if (CHAR_ESC == RecvChar) {
+            RUNNING = 0;
+        }
+        else if (('0' <= RecvChar) && (RecvChar <= '2')) {
+            RecvBuffer[n_chars] = RecvChar;
+            n_chars++;
+        }
+    }
+    
+    cleanup_platform();
+    return 0;
+}
+
+void rst_decoder (XScuGic *Intc, XGpioPs *Gpio, u16 DeviceId, u16 GpioIntrId)
+{
+    XGpioPs_Config *ConfigPtr;
+    ConfigPtr = XGpioPs_LookupConfig(DeviceId);
+    XGpioPs_CfgInitialize(Gpio, ConfigPtr, ConfigPtr->BaseAddr);
+
+    XGpioPs_SetDirectionPin(Gpio, clk_out, 0);
+    // 循环上限改为 4
+    for (int i = 0; i < 4; i++) {
+        XGpioPs_SetDirectionPin(Gpio, letter[i], 0); 
+        XGpioPs_SetDirectionPin(Gpio, state_probe[i], 0);
+    }
+
+    XGpioPs_SetDirectionPin(Gpio, clk_in, 1); 
+    XGpioPs_SetOutputEnablePin(Gpio, clk_in, 1);
+    XGpioPs_SetDirectionPin(Gpio, enable, 1);
+    XGpioPs_SetOutputEnablePin(Gpio, enable, 1);
+
+    for (int i = 0; i < 2; i++) {
+        XGpioPs_SetDirectionPin(Gpio, in_vec[i], 1);
+        XGpioPs_SetOutputEnablePin(Gpio, in_vec[i], 1);
+    }
+
+    XGpioPs_WritePin(Gpio, clk_in, 0);
+    XGpioPs_WritePin(Gpio, enable, 0);
+    for (int i = 0; i < 2; i++) {
+        XGpioPs_WritePin(Gpio, in_vec[i], 0);
+    }
+
+    usleep(100);
+    return;
+}
+
+void call_decoder(u8 RecvBuffer[], u32 n_chars, XGpioPs *Gpio)
+{
+    u32 sum;
+    u32 base;
+
+    XGpioPs_WritePin(Gpio, enable, 1);
+
+    for (int i = 0; i < n_chars; i++)
+    {
+        switch(RecvBuffer[i])
+        {
+            case '0':
+                XGpioPs_WritePin(Gpio, in_vec[1], 0);
+                XGpioPs_WritePin(Gpio, in_vec[0], 0);
+                break;
+            case '1':
+                XGpioPs_WritePin(Gpio, in_vec[1], 0);
+                XGpioPs_WritePin(Gpio, in_vec[0], 1);
+                break;
+            case '2':
+                XGpioPs_WritePin(Gpio, in_vec[1], 1);
+                XGpioPs_WritePin(Gpio, in_vec[0], 0);
+                break;
+            default:
+                xil_printf("wrong input!\n");
+                break;
+        }
+
+        XGpioPs_WritePin(Gpio, clk_in, 1);
+
+        if (XGpioPs_ReadPin(Gpio, clk_out) == 1)
+        {
+            sum = 0;
+            base = 1;
+            
+            // 读取 4 个 bit 计算数值 (上限改为 4)
+            for (int j = 0; j < 4; j++)
+            {
+                sum = sum + XGpioPs_ReadPin(Gpio, letter[j]) * base;
+                base = base * 2;
+            }
+
+            // 新增 8 个 case 分支打印扩展字母
+            switch(sum)
+            {
+                case 0: xil_printf("_"); break;
+                case 1: xil_printf("E"); break;
+                case 2: xil_printf("T"); break;
+                case 3: xil_printf("I"); break;
+                case 4: xil_printf("A"); break;
+                case 5: xil_printf("N"); break;
+                case 6: xil_printf("M"); break;
+                case 7: xil_printf("S"); break;
+                case 8: xil_printf("U"); break;
+                case 9: xil_printf("R"); break;
+                case 10: xil_printf("W"); break;
+                case 11: xil_printf("D"); break;
+                case 12: xil_printf("K"); break;
+                case 13: xil_printf("G"); break;
+                case 14: xil_printf("O"); break;
+            }
+        }
+
+        XGpioPs_WritePin(Gpio, clk_in, 0);
+    }
+
+    xil_printf("\n");
+
+    XGpioPs_WritePin(Gpio, enable, 0);
+    XGpioPs_WritePin(Gpio, clk_in, 1);
+    XGpioPs_WritePin(Gpio, clk_in, 0);
+    
+    return;
+}
