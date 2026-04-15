@@ -1,0 +1,99 @@
+from pynq import Overlay
+from pynq import GPIO
+
+# ==========================================
+# 1. 烧录支持 14 字母的新版比特流
+# ==========================================
+ol = Overlay('morse_decoder.bit')
+ol.download()
+
+# ==========================================
+# 2. 重新定义 GPIO 引脚映射 (编号顺延)
+# ==========================================
+clk_out = GPIO(GPIO.get_gpio_pin(0), 'in')
+letter = []
+state_probe = []
+
+# letter 和 state_probe 现在都是 4-bit (循环 4 次)
+for i in range(4):
+    letter.append(GPIO(GPIO.get_gpio_pin(i+1), 'in'))       # 分配到引脚 1, 2, 3, 4
+    state_probe.append(GPIO(GPIO.get_gpio_pin(i+5), 'in'))  # 分配到引脚 5, 6, 7, 8
+
+# 因为前面多占了位置，输出引脚从第 9 号开始
+clk_in = GPIO(GPIO.get_gpio_pin(9), 'out')                  # 引脚 9
+enable = GPIO(GPIO.get_gpio_pin(10), 'out')                 # 引脚 10
+in_vec = []
+for i in range(2):
+    in_vec.append(GPIO(GPIO.get_gpio_pin(i+11), 'out'))     # 引脚 11, 12
+
+# ==========================================
+# 3. 复位输出并定义新的测试消息
+# ==========================================
+clk_in.write(0)
+enable.write(0)
+in_vec[1].write(0)
+in_vec[0].write(0)
+
+# 我们来测试著名的 SOS 求救信号: S(...) O(---) S(...) 
+# 对应的序列为: 1,1,1,0,  2,2,2,0,  1,1,1,0
+msg_in = (1, 1, 1, 0, 2, 2, 2, 0, 1, 1, 1, 0)
+msg_out = []
+
+# ==========================================
+# 4. 主解码循环与扩充的字典
+# ==========================================
+enable.write(1)
+
+for i in msg_in:
+    # 模拟电码输入
+    if i == 0:
+        in_vec[1].write(0)
+        in_vec[0].write(0)
+    elif i == 1:
+        in_vec[1].write(0)
+        in_vec[0].write(1)
+    elif i == 2:
+        in_vec[1].write(1)
+        in_vec[0].write(0)
+    else:
+        print('wrong input!')
+
+    # 模拟时钟上升沿
+    clk_in.write(1)
+    
+    # 检测 FPGA 输出反馈
+    if clk_out.read() > 0:
+        sum_val = 0
+        # 核心修改：读取 4 位数据计算数值
+        for j in range(4):
+            sum_val = sum_val + letter[j].read() * pow(2, j)
+            
+        # 核心修改：扩充的字母映射表
+        if sum_val == 0:
+            msg_out.append('_')
+        elif sum_val == 1: msg_out.append('E')
+        elif sum_val == 2: msg_out.append('T')
+        elif sum_val == 3: msg_out.append('I')
+        elif sum_val == 4: msg_out.append('A')
+        elif sum_val == 5: msg_out.append('N')
+        elif sum_val == 6: msg_out.append('M')
+        # ------ 下面是新增的 8 个字母 ------
+        elif sum_val == 7: msg_out.append('S')
+        elif sum_val == 8: msg_out.append('U')
+        elif sum_val == 9: msg_out.append('R')
+        elif sum_val == 10: msg_out.append('W')
+        elif sum_val == 11: msg_out.append('D')
+        elif sum_val == 12: msg_out.append('K')
+        elif sum_val == 13: msg_out.append('G')
+        elif sum_val == 14: msg_out.append('O')
+            
+    # 模拟时钟下降沿
+    clk_in.write(0)
+
+# 关闭使能、时钟复位
+enable.write(0)
+clk_in.write(1)
+clk_in.write(0)
+
+print("解码结果为:")
+print(msg_out)
